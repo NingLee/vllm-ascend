@@ -44,6 +44,7 @@ from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MambaSpec
 from vllm.v1.request import Request
 
+from tests.ut.kvpp_utils import release_pcp_kwargs
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.patch.platform import patch_kv_cache_coordinator as mod
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
@@ -278,7 +279,8 @@ def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
             KVCacheGroupSpec(["state"], replace(MAMBA_SPEC, block_size=HASH_BLOCK_SIZE)),
         ]
     config.kv_transfer_config = _kv_transfer_config(is_kv_producer=True, is_kv_consumer=True)
-    core_options: dict[str, Any] = {"use_eagle": False} if vllm_version_is("0.34.0") else {}
+    # pcp_world_size / use_eagle only exist on the v0.34.0 coordinator;
+    # upstream main dropped pcp_world_size from HybridKVCacheCoordinator.
     coordinator = AscendHybridKVCacheCoordinator(
         config,
         max_model_len=1024,
@@ -286,11 +288,10 @@ def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
-        pcp_world_size=1,
+        **release_pcp_kwargs(use_eagle=False),
         scheduler_block_size=HASH_BLOCK_SIZE,
         hash_block_size=HASH_BLOCK_SIZE,
         num_hash_lookahead_tokens=1,
-        **core_options,
     )
     prefix_len = num_pages * HASH_BLOCK_SIZE
     request = Request(
