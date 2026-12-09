@@ -404,8 +404,9 @@ class _AscendVLPreprocessMixin:
         )
         selected_grid = [grid_thw[i] for i in indices]
         if indices and not mm_kwargs.get(_DEVICE_PREPROCESS_DONE) and self._device_do_normalize:
-            norm = self.image_input_norm if modality == "image" else self.input_norm
-            selected_pv = norm(selected_pv, self.visual.dtype)
+            # Images and videos share the HF-fused normalizer: the affine
+            # form rounds pixel value 127 to the adjacent BF16 value.
+            selected_pv = self.image_input_norm(selected_pv, self.visual.dtype)
         return {
             pv_key: selected_pv,
             grid_key: selected_grid,
@@ -438,9 +439,10 @@ class _AscendVLPreprocessMixin:
             sizes = (grid_thw.prod(-1) // self._ms // self._ms).tolist()
             return embeds.split(sizes)
         # With mm_device_do_normalize enabled the CPU video processor ran
-        # with do_rescale/do_normalize disabled; the normalizer (identity
-        # when the feature is off) runs here exactly once.
-        pixel_values = self.input_norm(video_input["pixel_values_videos"], self.visual.dtype)
+        # with do_rescale/do_normalize disabled; the HF-fused normalizer
+        # shared with the image path (identity when the feature is off)
+        # runs here exactly once.
+        pixel_values = self.image_input_norm(video_input["pixel_values_videos"], self.visual.dtype)
         return self._run_visual(pixel_values, grid_thw)
 
 

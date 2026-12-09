@@ -575,3 +575,68 @@ def test_image_normalization_matches_hf_at_patch_embed(
             model._process_image_input({"type": "pixel_values", **raw})
 
     torch.testing.assert_close(model.visual.seen, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("select_for_graph", [False, True])
+@pytest.mark.parametrize(
+    ("mean", "std", "do_normalize", "rescale_factor", "dtype"),
+    [
+        pytest.param(0.5, 0.5, True, 1 / 255, torch.bfloat16, id="qwen-default"),
+        pytest.param(0.0, 1.0, True, 1 / 255, torch.float32, id="neutral-normalize-fp32"),
+        pytest.param(0.0, 1.0, False, 1 / 255, torch.float32, id="rescale-only-fp32"),
+        pytest.param(0.0, 1.0, True, 0.9, torch.bfloat16, id="neutral-normalize-bf16"),
+        pytest.param(0.0, 1.0, False, 0.9, torch.bfloat16, id="rescale-only-bf16"),
+    ],
+)
+def test_video_normalization_matches_image_path_at_patch_embed(
+    tmp_path, select_for_graph, mean, std, do_normalize, rescale_factor, dtype
+):
+    """Video patches must reach the ViT with the same HF-fused coefficients
+    as images (#25291): with the Qwen defaults, the affine form rounds pixel
+    value 127 to the adjacent BF16 value (-0.00390625) while the fused form
+    gives -0.003936767578125. The image path is already proven HF-exact by
+    test_image_normalization_matches_hf_at_patch_embed, so video==image here
+    proves video==HF; the explicit 127 check pins the discriminating value.
+    """
+    proc = _make_image_processor(
+        image_mean=[mean] * C, image_std=[std] * C, do_normalize=do_normalize, rescale_factor=rescale_factor
+    )
+    proc.save_pretrained(tmp_path)
+    with patch("vllm_ascend.platform.NPUPlatform.check_and_update_config"):
+        config = VllmConfig()
+    with set_current_vllm_config(config):
+        model = _initialized_norm_probe(
+            True, model=str(tmp_path), revision=None, hf_image_processor_config=proc.to_dict()
+        )
+    model.visual.dtype = dtype
+    # Raw float32 patches (stock CPU output with do_rescale/do_normalize
+    # disabled): values cycle 0..255, so the 127 BF16 midpoint case is
+    # covered at element [0, 127] of the first patch.
+    num_patches = 4
+    patches = (torch.arange(num_patches * PATCH_DIM, dtype=torch.float32) % 256).reshape(num_patches, PATCH_DIM)
+    grid_thw = torch.tensor([[1, 2, 2]])
+    inputs = {"pixel_values_videos": patches, "video_grid_thw": grid_thw}
+
+    with pytest.raises(_ReachedPatchEmbed):
+        if select_for_graph:
+            selected = model.select_encoder_cudagraph_items(inputs, [0])
+            model.visual(selected["pixel_values_videos"], grid_thw=selected["video_grid_thw"])
+        else:
+            model._process_video_input({"type": "pixel_values_videos", **inputs})
+    video_seen = model.visual.seen
+
+    with pytest.raises(_ReachedPatchEmbed):
+        model._process_image_input(
+            {"type": "pixel_values", "pixel_values": patches, "image_grid_thw": grid_thw, "image_hw": None}
+        )
+    torch.testing.assert_close(video_seen, model.visual.seen, rtol=0, atol=0)
+
+    if mean == 0.5 and std == 0.5 and rescale_factor == 1 / 255:
+        # (127 - 127.5) / 127.5 in FP32, then BF16: the fused value, not
+        # the affine midpoint rounding (-0.00390625).
+        torch.testing.assert_close(
+            video_seen[0, 127],
+            torch.tensor(-0.003936767578125, dtype=torch.bfloat16),
+            rtol=0,
+            atol=0,
+        )
