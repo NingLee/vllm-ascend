@@ -587,6 +587,20 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             self.bgmv_expand_slice(delta, b_flat, y2d, combined_idx, cur_offset, out_size, add_inputs=True)
             cur_offset += out_size
 
+    def _get_sampler_indices(self, num_rows: int) -> torch.Tensor:
+        num_valid = self.indices_len[1] or 0
+        if num_rows <= num_valid:
+            return torch.narrow(self._sampler_indices, 0, 0, num_rows)
+        indices = torch.full(
+            (num_rows,),
+            -1,
+            dtype=self._sampler_indices.dtype,
+            device=self._sampler_indices.device,
+        )
+        if num_valid > 0:
+            indices[:num_valid].copy_(self._sampler_indices[:num_valid])
+        return indices
+
     def add_lora_logits(
         self,
         y: torch.Tensor,
@@ -618,7 +632,12 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         x = x.view(-1, x.shape[-1])
         r = lora_b_stacked.size(-1)
 
-        indices = torch.narrow(self._sampler_indices, 0, 0, x.size(0))
+        # _sampler_indices holds one entry per request (indices_len[1]),
+        # but during prefill with prompt logprobs x has one row per sampled
+        # prompt token, so x.size(0) can exceed it. Entries past the
+        # initialized prefix are uninitialized torch.empty memory; pad those
+        # rows with -1 (no LoRA) instead of reading them.
+        indices = self._get_sampler_indices(x.size(0))
 
         if y.size(1) < r:
             # Ascend bgmv_expand requires hidden_out >= hidden_in (LoRA rank).

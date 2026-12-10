@@ -390,6 +390,41 @@ def test_add_lora_logits_uses_sampler_indices() -> None:
     wrapper.bgmv_expand.assert_called_once()
 
 
+def test_add_lora_logits_pads_sampler_indices_for_prompt_logprobs() -> None:
+    # Prefill with prompt logprobs: one x row per sampled prompt token, so
+    # x.size(0) exceeds the per-request sampler indices. The tail of the
+    # torch.empty buffer (99 here) must never be read; those rows get -1.
+    wrapper = _make_wrapper()
+    wrapper._sampler_indices = torch.tensor([1, 0, 99, 99])
+    wrapper.indices_len = [4, 2, 2, 4]
+    y = torch.zeros(4, 8)
+    x = torch.ones(4, 4)
+    a = torch.ones(3, 4, 4)
+    b = torch.ones(3, 8, 4)
+    wrapper.add_lora_logits(y, x, a, b, 0.5)
+    assert torch.equal(
+        wrapper.bgmv_shrink.call_args.args[3], torch.tensor([1, 0, -1, -1])
+    )
+    wrapper.bgmv_expand.assert_called_once()
+
+
+def test_add_lora_logits_matmul_masks_padded_sampler_rows() -> None:
+    # Same over-long x, but through the matmul fallback (num_labels < rank):
+    # -1 rows must contribute a zero delta, not read garbage indices.
+    wrapper = _make_wrapper()
+    wrapper._sampler_indices = torch.tensor([1, 0, 99, 99])
+    wrapper.indices_len = [4, 2, 2, 4]
+    y = torch.zeros(4, 2)
+    x = torch.ones(4, 4)
+    a = torch.ones(3, 1, 4, 4)
+    b = torch.ones(3, 1, 2, 4)
+    wrapper.add_lora_logits(y, x, a, b, 1.0)
+    wrapper.bgmv_shrink.assert_not_called()
+    torch.testing.assert_close(
+        y, torch.tensor([[16.0, 16.0], [16.0, 16.0], [0.0, 0.0], [0.0, 0.0]])
+    )
+
+
 def test_punica_wrapper_is_collected_from_global_registry() -> None:
     with (
         patch(
