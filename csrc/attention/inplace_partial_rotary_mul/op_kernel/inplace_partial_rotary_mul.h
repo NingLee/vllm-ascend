@@ -173,16 +173,21 @@ __aicore__ inline void InplacePartialRotaryMulABA<T, isBrc, R>::ComputeMul(Local
         int64_t xtotalNum = onceA * count;
         Mul(dtsUb, src0Ub, src1Ub, xtotalNum); //x*cos 非brc elewise乘
     } else {
-        if (headDim <= 64) {
+        // The repeat stride is in 32B blocks, so it must follow headDim
+        // instead of assuming 64 floats per head. Mul's repeatTimes is
+        // uint8_t; fall back to the per-head loop when numHead would wrap
+        // or headDim is not a whole number of blocks.
+        if (headDim <= 64 && headDim % perBlock32 == 0 && numHead <= 255) {
             int32_t mask = headDim;
+            const uint8_t headStride = static_cast<uint8_t>(headDim / perBlock32);
             repeatParams_.dstBlkStride = 1;
             repeatParams_.src0BlkStride = 1;
             repeatParams_.src1BlkStride = 1;
-            repeatParams_.dstRepStride = 8;
-            repeatParams_.src0RepStride = 8;
+            repeatParams_.dstRepStride = headStride;
+            repeatParams_.src0RepStride = headStride;
             repeatParams_.src1RepStride = 0;
             for (int64_t j =0; j<onceA; j++) {
-                Mul(dtsUb[j*count], src0Ub[j*count], src1Ub[j*headDim], mask, numHead, repeatParams_); //x*cos 非brc elewise乘
+                Mul(dtsUb[j*count], src0Ub[j*count], src1Ub[j*headDim], mask, static_cast<uint8_t>(numHead), repeatParams_);
             }
         } else {
             for (int64_t j =0; j < onceA; j++) {

@@ -126,3 +126,29 @@ def test_inplace_partial_rotary_mul(num_tokens: int, dtype, atol, rtol, negate_s
     gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
+
+
+def test_inplace_partial_rotary_mul_small_rotary_dim():
+    # Regression test: with rotary_dim < 64 the broadcast Mul repeat stride
+    # must follow rotary_dim; a hardcoded 64-float stride skips heads.
+    x = torch.ones((1, 1, 4, 64), dtype=torch.float32)
+    cos = torch.full((1, 1, 1, 32), 0.5, dtype=torch.float32)
+    sin = torch.full((1, 1, 1, 32), 0.25, dtype=torch.float32)
+
+    out = x.clone().npu()
+    torch.ops._C_ascend.inplace_partial_rotary_mul(
+        out,
+        cos.npu(),
+        sin.npu(),
+        rotary_mode="interleave",
+        partial_slice=[32, 64],
+        negate_sin=False,
+    )
+
+    expected = x.clone()
+    expected[..., 32:] = torch.tensor([0.25, 0.75] * 16, dtype=torch.float32)
+    torch.testing.assert_close(out.cpu(), expected, atol=1e-5, rtol=1e-5)
+
+    gc.collect()
+    torch.npu.empty_cache()
+    torch.npu.reset_peak_memory_stats()
