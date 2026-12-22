@@ -18,7 +18,6 @@ from vllm_ascend.hisparse.host_pool import MappedHostTensor
 from vllm_ascend.ops.triton.hisparse import (
     gather_resident_rows_kernel,
     gather_rows_kernel,
-    invalidate_kernel,
     invalidate_written_slots_batched,
     invalidate_written_slots_sorted,
     pack_attention_rows_kernel,
@@ -27,9 +26,6 @@ from vllm_ascend.ops.triton.hisparse import (
 )
 
 _SORT_MIN_DIRECT_TILES = 64 * 1024
-_SORT_BUFFER_LIMIT_BYTES = 768 * 1024
-# Bound sequential writes per tile on the arch22 decode path.
-_BATCH_INVALIDATE_MAX_WRITES = 64
 _BATCH_INVALIDATE_TILE = 2048
 # Reserve an aligned record for the compact attention bitmap in each plan row.
 HOST_PLAN_BITMAP_WORDS = 8
@@ -414,31 +410,19 @@ class HiSparseNPUOps:
             return
         if region_stride == 0 or num_state_rows == 0 or groups == 0:
             return
-        if not is_950() and num_tokens <= _BATCH_INVALIDATE_MAX_WRITES:
-            invalidate_written_slots_batched[(triton.cdiv(region_stride, _BATCH_INVALIDATE_TILE), groups)](
-                group_table,
-                request_state_indices,
-                req_id_per_token,
-                written_slots,
-                num_tokens,
-                REQUESTS=request_state_indices.numel(),
-                STATE_ROWS=num_state_rows,
-                REGION=region_stride,
-                BLOCK=_BATCH_INVALIDATE_TILE,
-                multibuffer=False,
-            )
-            return
         tile = 256
         hot_tiles = triton.cdiv(region_stride, tile)
         table_tiles = groups * hot_tiles
         search_steps = num_tokens.bit_length()
-        # Direct invalidation scans the Hot tiles for each write. Sorting
-        # instead searches once per state and Hot tile. Keep a margin for
-        # sorting and cap the three int64 buffers before launching it.
+        # A per-token scan of the Hot tiles races with itself: concurrent
+        # programs for one request read-modify-write the same tag tile and
+        # overwrite each other's invalidations. Sorting instead searches
+        # once per state and Hot tile, with one owner program per tile.
+        # Keep a margin for sorting before launching it; the three int64
+        # buffers scale with the write count (24 bytes per write).
         direct_tiles = num_tokens * table_tiles
         search_probes = num_state_rows * table_tiles * search_steps
-        sort_buffer_bytes = 3 * num_tokens * torch.int64.itemsize
-        if direct_tiles >= 2 * search_probes + _SORT_MIN_DIRECT_TILES and sort_buffer_bytes <= _SORT_BUFFER_LIMIT_BYTES:
+        if direct_tiles >= 2 * search_probes + _SORT_MIN_DIRECT_TILES:
             keys = torch.empty((num_tokens,), dtype=torch.int64, device=device)
             sorted_keys = torch.empty_like(keys)
             order = torch.empty_like(keys)
@@ -465,15 +449,19 @@ class HiSparseNPUOps:
                 multibuffer=False,
             )
             return
-        invalidate_kernel[(num_tokens, hot_tiles, groups)](
+        # Otherwise one program owns each tag tile across all states and
+        # processes the writes sequentially, so no two programs ever
+        # read-modify-write the same tile.
+        invalidate_written_slots_batched[(triton.cdiv(region_stride, _BATCH_INVALIDATE_TILE), groups)](
             group_table,
             request_state_indices,
             req_id_per_token,
             written_slots,
+            num_tokens,
             REQUESTS=request_state_indices.numel(),
             STATE_ROWS=num_state_rows,
             REGION=region_stride,
-            BLOCK=tile,
+            BLOCK=_BATCH_INVALIDATE_TILE,
             multibuffer=False,
         )
 

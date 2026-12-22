@@ -182,37 +182,14 @@ def gather_rows_kernel(
                     tl.store(hot + destination_offset + start + offset, payload, mask=start + offset < ROW_BYTES)
 
 
-@triton.jit
-def invalidate_kernel(
-    tables,
-    states,
-    requests,
-    written,
-    REQUESTS: tl.constexpr,
-    STATE_ROWS: tl.constexpr,
-    REGION: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    dgi = tl.load(tables + tl.program_id(2)).to(tl.pointer_type(tl.int32))
-    token = tl.program_id(0)
-    offset = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    request = tl.load(requests + token)
-    state = tl.load(states + request, mask=(request >= 0) & (request < REQUESTS), other=_INVALID_INDEX)
-    value = tl.load(written + token)
-    valid = (state >= 0) & (state < STATE_ROWS) & (value >= 0) & (offset < REGION)
-    ptr = dgi + state.to(tl.int64) * REGION + offset
-    cached = tl.load(ptr, mask=valid, other=_INVALID_INDEX)
-    tl.store(ptr, _INVALID_INDEX, mask=valid & (cached == value))
-
-
-@triton.jit(do_not_specialize=["ROWS"])
+@triton.jit(do_not_specialize=["ROWS", "REQUESTS"])
 def invalidate_written_slots_batched(
     tables,
     states,
     requests,
     written,
     ROWS,
-    REQUESTS: tl.constexpr,
+    REQUESTS,
     STATE_ROWS: tl.constexpr,
     REGION: tl.constexpr,
     BLOCK: tl.constexpr,

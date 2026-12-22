@@ -132,7 +132,7 @@ def test_hisparse_invalidate_written_slots_empty_inputs(empty, empty_view):
         invalidate(groups.view(-1, 1), states, requests, written, state_count, region)
 
 
-@pytest.mark.parametrize("count", [64, 65])
+@pytest.mark.parametrize("count", [64, 65, 128])
 def test_hisparse_invalidate_written_slots_write_count(count):
     """The shared Triton kernel has no native write-count ceiling."""
     table = torch.arange(count, dtype=torch.int32, device="npu")[None]

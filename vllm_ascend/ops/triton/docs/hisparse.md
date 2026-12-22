@@ -84,13 +84,14 @@ Prefill staging supplies both sizes at runtime to reuse the same kernel across
 staging sizes. Compact and other masked launches keep the `None` defaults and
 use `HOT_ROWS` and `TOP_K`.
 
-### `invalidate_kernel` and `invalidate_written_slots_batched`
+### `invalidate_written_slots_batched`
 
-On A2/A3, up to 64 writes use one program per group and tag tile, processing
-writes sequentially within that owner. Contiguous stores preserve unmatched
-tags and avoid the cross-program locking of masked scatter stores. INT64
-written slots are range-checked before INT32 comparison. Larger writes and
-950PR&950DT Products retain the existing direct/sorted dispatch.
+Writes that do not take the sorted route below use one program per group and
+tag tile, processing writes sequentially within that owner, on every device.
+Contiguous stores preserve unmatched tags. A per-token scan is not used: its
+masked store lowers to an unlocked full-tile read-modify-write, so concurrent
+programs for one request overwrite each other's invalidations. INT64 written
+slots are range-checked before INT32 comparison.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
@@ -98,8 +99,8 @@ written slots are range-checked before INT32 comparison. Larger writes and
 | `states` | Input | Request-to-state mapping | INT32 | `[requests]` |
 | `requests`, `written` | Input | Request ID and updated Host row ID per token | INT32; INT32 or INT64 | `[tokens]` |
 | Tables addressed by `tables` | Input/Output | Invalidate entries matching an updated row in its state | INT32 | Contiguous `[states, hot_capacity]` |
-| `REQUESTS`, `STATE_ROWS`, `REGION`, `BLOCK` | Attribute | Request count, state count, Hot capacity and scan tile | Integer | Scalar |
-| `ROWS` (batched only) | Attribute | Runtime write count; does not specialize the kernel | Integer | Scalar |
+| `STATE_ROWS`, `REGION`, `BLOCK` | Attribute | State count, Hot capacity and scan tile | Integer | Scalar |
+| `ROWS`, `REQUESTS` | Attribute | Runtime write and request counts; do not specialize the kernel | Integer | Scalar |
 
 ### `pack_written_slot_keys` and `invalidate_written_slots_sorted`
 
