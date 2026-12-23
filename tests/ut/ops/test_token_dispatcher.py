@@ -598,6 +598,50 @@ def test_allgather_mxfp8_ceil_quantization(prequantized):
     assert output.dynamic_scale is scales
 
 
+@pytest.mark.parametrize("with_expert_map", [False, True])
+def test_allgather_router_weight_on_input_not_reapplied_in_combine(with_expert_map):
+    # Regression test for #27828: with apply_router_weight_on_input the
+    # weight is multiplied into hidden_states during dispatch, so the
+    # combine metadata must carry ones (or only the expert_map mask),
+    # otherwise token_combine applies the weight a second time via probs.
+    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_local_experts=2)
+    hidden_states = torch.ones(2, 128)
+    topk_weights = torch.tensor([[0.5], [0.25]])
+    topk_ids = torch.tensor([[0], [1]], dtype=torch.int32)
+    # Expert 1 is not local to this rank when an expert_map is present.
+    expert_map = torch.tensor([0, -1], dtype=torch.int32) if with_expert_map else None
+    token_input = build_token_dispatch_input_fixture(
+        hidden_states=hidden_states,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        expert_map=expert_map,
+        apply_router_weight_on_input=True,
+    )
+    init_routing_output = (
+        torch.randn(2, 128),
+        torch.tensor([0, 1], dtype=torch.int32),
+        torch.tensor([1, 1], dtype=torch.int32),
+        None,
+    )
+    with (
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
+            return_value=init_routing_output,
+        ) as mock_init_routing,
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.get_ep_group",
+            return_value=SimpleNamespace(rank_in_group=0),
+        ),
+    ):
+        output = dispatcher.token_dispatch(token_dispatch_input=token_input)
+
+    # Input hidden_states were scaled by the router weight exactly once.
+    routed_input = mock_init_routing.call_args.args[0]
+    torch.testing.assert_close(routed_input, hidden_states * topk_weights)
+    expected_probs = torch.tensor([[1.0], [0.0]]) if with_expert_map else torch.ones(2, 1)
+    torch.testing.assert_close(output.combine_metadata.topk_weights, expected_probs)
+
+
 @patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_dynamic_mx_quant_scale_alg", return_value=0)
 def test_allgather_token_dispatch_quant_mode_without_dynamic_scale(_scale_alg):
     dispatcher = TokenDispatcherWithAllGather(top_k=2, num_experts=128)

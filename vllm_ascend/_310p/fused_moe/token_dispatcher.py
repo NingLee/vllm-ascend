@@ -51,6 +51,10 @@ class TokenDispatcherWithAllGather310(TokenDispatcherWithAllGather):
             _, topk = topk_weights.shape
             assert topk == 1, "Only support topk=1 when `apply_router_weight_on_input` is True"
             hidden_states = hidden_states * topk_weights.to(hidden_states.dtype)
+            # The router weight is already applied to the input, so combine
+            # must not apply it again via `probs`. Reset to ones; the
+            # expert_map mask below still zeroes out non-local experts.
+            topk_weights = torch.ones_like(topk_weights)
         if expert_map is not None:
             mask = expert_map[topk_ids] != -1
             topk_weights = topk_weights * mask
