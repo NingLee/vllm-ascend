@@ -913,6 +913,31 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         self.mock_npu_dynamic_quant.assert_not_called()
         self.assertIsNone(result.dynamic_scale)
 
+    def test_router_weight_on_input_scales_dispatch_and_unit_combine_probs(self):
+        hidden_states = torch.full((8, 16), 4.0)
+        topk_weights = torch.tensor([[0.5], [0.25], [0.75], [1.0]] * 2)
+        topk_ids = torch.zeros((8, 1), dtype=torch.int64)
+        self.dispatcher.expert_ids_per_ep_rank = torch.tensor([0, 1], dtype=torch.int32)
+        self.dispatcher.local_expert_indices = [0, 1]
+
+        for apply_on_input, expected_scale in [(True, topk_weights), (False, torch.ones_like(topk_weights))]:
+            self.mock_npu_moe_token_permute.reset_mock()
+            token_dispatch_input = build_token_dispatch_input_fixture(
+                hidden_states=hidden_states.clone(),
+                topk_weights=topk_weights.clone(),
+                topk_ids=topk_ids,
+                apply_router_weight_on_input=apply_on_input,
+            )
+            with self._mock_split_copy_state(self.dispatcher):
+                result = self.dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
+            dispatched = self.mock_npu_moe_token_permute.call_args_list[0].kwargs["tokens"]
+            torch.testing.assert_close(dispatched, hidden_states * expected_scale)
+            combine_weights = result.combine_metadata.topk_weights
+            if apply_on_input:
+                torch.testing.assert_close(combine_weights, torch.ones_like(topk_weights))
+            else:
+                torch.testing.assert_close(combine_weights, topk_weights)
+
     def _mock_split_copy_state(self, dispatcher):
         input_splits_cpu = torch.empty(2, dtype=torch.int64)
         output_splits_cpu = torch.empty(2, dtype=torch.int64)
