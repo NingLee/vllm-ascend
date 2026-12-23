@@ -318,3 +318,55 @@ def test_cross_layer_prepared_inputs_are_reused(selector, monkeypatch, fp8_quant
     # Prepared metadata/weights are reusable, but the selection output is not:
     # packing leaves row-dependent unused columns untouched.
     assert not torch.any(inputs["out"] == 123)
+
+
+@pytest.mark.parametrize("prepared_width", [1, 4], ids=["matching-width", "stale-width"])
+def test_int8_prepared_metadata_reuse_checks_decode_width(selector, monkeypatch, prepared_width):
+    # Regression for #27833: INT8 metadata tiling encodes
+    # max_seqlen_q=decode_width, which can change between eager steps while
+    # the row count stays equal. A schedule prepared for another width must
+    # be rebuilt, not fed to the kernel with the new width.
+    module, _, _, _ = selector
+    inputs = _inputs()
+    metadata = inputs["attn_metadata"]
+    prepared = torch.empty(1024, dtype=torch.int32)
+    metadata.qsa_c8_lightning_v2_metadata = prepared
+    metadata.qsa_c8_lightning_v2_decode_width = prepared_width
+    inputs["compressed_key_cache"] = torch.empty(8, 16, 1, 132, dtype=torch.int8)
+    monkeypatch.setattr(module, "request_batched_decode_width", lambda attn_metadata, rows: 1)
+    monkeypatch.setattr(
+        module,
+        "qsa_int8_c8_indexer_cache_views",
+        lambda cache: (torch.empty(8, 16, 1, 128, dtype=torch.int8), torch.ones(8, 16, 1)),
+    )
+    monkeypatch.setattr(
+        module,
+        "prepare_qli_query",
+        lambda query: (
+            torch.empty(query.shape[0], query.shape[1], 128, dtype=torch.int8),
+            torch.ones(query.shape[:2]),
+            torch.ones(query.shape[:2]),
+        ),
+    )
+    quant_metadata = Mock(return_value=torch.empty(1024, dtype=torch.int32))
+    quant_indexer = Mock(return_value=(torch.zeros(6, 1, 512, dtype=torch.int32), torch.empty(0)))
+    monkeypatch.setattr(
+        torch.ops.cann_ops_transformer, "quant_lightning_indexer_metadata", quant_metadata, raising=False
+    )
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer", quant_indexer, raising=False)
+
+    module.qsa_select_paged_tokens_lightning_v2(**inputs)
+
+    quant_indexer.assert_called_once()
+    assert quant_indexer.call_args.kwargs["max_seqlen_q"] == 1
+    if prepared_width == 1:
+        quant_metadata.assert_not_called()
+        assert quant_indexer.call_args.kwargs["metadata"] is prepared
+    else:
+        quant_metadata.assert_called_once()
+        assert quant_metadata.call_args.kwargs["max_seqlen_q"] == 1
+        rebuilt = quant_metadata.return_value
+        assert quant_indexer.call_args.kwargs["metadata"] is rebuilt
+        # The rebuilt schedule is published for later layers in this forward.
+        assert metadata.qsa_c8_lightning_v2_metadata is rebuilt
+        assert metadata.qsa_c8_lightning_v2_decode_width == 1

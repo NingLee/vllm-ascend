@@ -36,6 +36,9 @@ _MAX_INDEXER_PAGE_ROWS = 1024
 _QLI_SMALL_PAGE_STATES = 32
 QSAIndexerCache: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 _QLI_METADATA_CACHE_KEY = "_qsa_int8_qli_v2_metadata_cache"
+# Records the max_seqlen_q a prepared INT8 metadata tensor was built with, so
+# the forward reuse guard can reject a schedule from an earlier batch shape.
+INT8_LIGHTNING_METADATA_DECODE_WIDTH_FIELD = "qsa_c8_lightning_v2_decode_width"
 
 
 def _tensor_storage_signature(tensor: torch.Tensor) -> tuple[int, int, tuple[int, ...], tuple[int, ...], torch.dtype]:
@@ -497,8 +500,27 @@ def qsa_select_paged_tokens_lightning_v2(
         if int8_quantized
         else int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
     )
-    if metadata is None or rows != prepared_rows:
+    # INT8 metadata encodes max_seqlen_q=decode_width in its tiling. In eager
+    # mode the width follows per-batch num_prefills/decode_query_len/
+    # max_query_len and can change while the row count stays equal, so a
+    # schedule prepared for another width must not be reused: feeding it to
+    # the kernel with the new width is an illegal tiling (507011).
+    prepared_decode_width = (
+        getattr(attn_metadata, INT8_LIGHTNING_METADATA_DECODE_WIDTH_FIELD, None) if int8_quantized else None
+    )
+    if (
+        metadata is None
+        or rows != prepared_rows
+        or (prepared_decode_width is not None and prepared_decode_width != decode_width)
+    ):
         metadata = metadata_op(q_in.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **meta_kwargs, **common)
+        if int8_quantized and rows == prepared_rows:
+            # Publish the rebuilt schedule so later layers in this forward
+            # reuse it instead of rebuilding (or reusing the stale one).
+            # A trimmed query (rows != prepared_rows) must not be published:
+            # its clamped boundaries do not describe the full row count.
+            setattr(attn_metadata, field, metadata)
+            setattr(attn_metadata, INT8_LIGHTNING_METADATA_DECODE_WIDTH_FIELD, decode_width)
     if (
         not quant_mode
         and hisparse_page_tables is not None

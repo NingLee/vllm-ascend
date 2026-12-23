@@ -21,7 +21,11 @@ from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
-from .lightning_indexer import can_pair_mxfp4_indexer_pages, request_batched_decode_width
+from .lightning_indexer import (
+    INT8_LIGHTNING_METADATA_DECODE_WIDTH_FIELD,
+    can_pair_mxfp4_indexer_pages,
+    request_batched_decode_width,
+)
 from .qsa_quantization import INDEXER_HEAD_DIM, INDEXER_METADATA_FIELDS, indexer_quant_mode
 
 _QLI_READ64_MANAGER_TOKENS = 1792
@@ -360,6 +364,12 @@ class Qwen4ExpPreparedInputAdapter:
         width = request_batched_decode_width(metadata, live_rows)
         block_table = getattr(metadata, "block_table", None)
         if width < 1 or not isinstance(block_table, torch.Tensor) or block_table.ndim != 2 or not block_table.shape[1]:
+            # Clear any schedule left on a reused metadata object: it was
+            # built for an earlier batch shape and must not be picked up by
+            # the forward reuse guard as if it described this step.
+            setattr(metadata, INDEXER_METADATA_FIELDS[QSAIndexerFormat.INT8_DYNAMIC.quant_mode], None)
+            setattr(metadata, INT8_LIGHTNING_METADATA_DECODE_WIDTH_FIELD, None)
+            metadata.qsa_c8_qli_inputs = None
             return
         compressed_cache = getattr(layer.indexer, "compressed_key_cache", None)
         kv_cache = getattr(compressed_cache, "kv_cache", None)
@@ -395,6 +405,7 @@ class Qwen4ExpPreparedInputAdapter:
         prepared = prepared_this_step.get(signature)
         if prepared is not None:
             setattr(metadata, field, prepared)
+            setattr(metadata, INT8_LIGHTNING_METADATA_DECODE_WIDTH_FIELD, width)
             metadata.qsa_c8_qli_inputs = prepared_this_step.get(("qli_inputs", *signature))
             return
 
@@ -431,6 +442,7 @@ class Qwen4ExpPreparedInputAdapter:
             prepared = self._persistent_metadata(signature, generated)
             qli_inputs = (cu_q_clamped, compressed_lengths, residual_lengths)
         setattr(metadata, field, prepared)
+        setattr(metadata, INT8_LIGHTNING_METADATA_DECODE_WIDTH_FIELD, width)
         metadata.qsa_c8_qli_inputs = qli_inputs
         prepared_this_step[signature] = prepared
         prepared_this_step[("qli_inputs", *signature)] = qli_inputs

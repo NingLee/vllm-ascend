@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, TypedDict
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -635,3 +636,35 @@ def test_shared_lightning_schedule_cache_hit_skips_derived_tensor_ops(monkeypatc
     with NoDerivedLengths():
         adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
     assert calls["li"] == 1
+
+
+def test_int8_lightning_prepare_records_width_and_clears_stale_schedule(monkeypatch):
+    # Regression for #27833: the prepared INT8 schedule must carry the
+    # decode width it was built with, and a step that cannot prepare one
+    # must not leave an earlier step's schedule on the metadata object.
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat
+
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    quant_metadata = Mock(return_value=torch.tensor([2, 4, 6], dtype=torch.int32))
+    monkeypatch.setattr(
+        torch.ops.cann_ops_transformer, "quant_lightning_indexer_metadata", quant_metadata, raising=False
+    )
+    layer = AscendQwen4ExpQSAAttention()
+    layer.indexer.qsa_indexer_format = QSAIndexerFormat.INT8_DYNAMIC
+    adapter = adapter_cls([layer])
+    metadata = SimpleNamespace(
+        seq_lens=torch.tensor([9]),
+        query_start_loc=torch.tensor([0, 2]),
+        num_actual_tokens=2,
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+    )
+    monkeypatch.setattr(input_adapter, "request_batched_decode_width", lambda attn_metadata, rows: 2)
+    adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step={})
+    assert quant_metadata.call_args.kwargs["max_seqlen_q"] == 2
+    assert metadata.qsa_c8_lightning_v2_decode_width == 2
+
+    monkeypatch.setattr(input_adapter, "request_batched_decode_width", lambda attn_metadata, rows: 0)
+    adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step={})
+    assert metadata.qsa_c8_lightning_v2_metadata is None
+    assert metadata.qsa_c8_lightning_v2_decode_width is None
+    assert metadata.qsa_c8_qli_inputs is None
